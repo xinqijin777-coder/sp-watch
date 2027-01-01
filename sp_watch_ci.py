@@ -13,7 +13,7 @@
 用法
   python3 sp_watch_ci.py --once --dry-run    # 跑一轮，只打印不推送
   python3 sp_watch_ci.py --once              # 跑一轮（CI 用），有货才推送
-  python3 sp_watch_ci.py --dump              # 打印解析到的全部商品，排查用
+  python3 sp_watch_ci.py --dump              # 打印解析到的指定商品，排查用
   python3 sp_watch_ci.py --test-push         # 发测试消息验证 webhook
   python3 sp_watch_ci.py                     # 常驻轮询（VPS 用，交给 systemd）
 
@@ -41,12 +41,20 @@ BASE = "https://www.smokingpipes.com"
 # 企业微信群机器人 webhook：GitHub Actions 里配成 repo secret: SP_WECOM_WEBHOOK
 WECOM_WEBHOOK = os.environ.get("SP_WECOM_WEBHOOK", "")
 
-# 关注的品牌页（品牌页比单个商品页稳定，能一次看到该品牌所有调配）
+# 品牌页仅用于读取数据。只记录、输出和提醒以下三个 SKU。
 BRANDS = [
-    ("Esoterica", "/pipe-tobacco/esoterica/"),
-    ("Balkan Sobranie", "/pipe-tobacco/Balkan-Sobranie/"),
-    ("Germain's", "/pipe-tobacco/germain/"),
+    ("Wessex", "/pipe-tobacco/wessex/"),
+    ("Samuel Gawith", "/pipe-tobacco/samuel-gawith/"),
 ]
+TARGETS = {
+    "Wessex": {
+        "003-068-0023": "Gold Brick Virginia Plug 100g",  # product_id=15990
+    },
+    "Samuel Gawith": {
+        "003-045-0018": "Special Brown Flake 50g",
+        "003-045-0082": "St. James Plug 8oz",
+    },
+}
 
 INTERVAL_SEC = 45          # 基础轮询间隔（秒）
 JITTER_SEC = 25            # 随机抖动上限，实际间隔 = INTERVAL + rand(0, JITTER)
@@ -147,7 +155,7 @@ def fetch(session, path, attempts=2):
 CARD_SPLIT = re.compile(r'(?i)<article class="product-card"')
 
 
-def parse_cards(html):
+def parse_cards(html, targets):
     items = []
     for blk in CARD_SPLIT.split(html)[1:]:
         blk = blk.split("</article>")[0]
@@ -155,6 +163,9 @@ def parse_cards(html):
         url = re.search(r'data-url="([^"]+)"', blk)
         title = re.search(r'(?is)product-card-title">\s*<a[^>]*>(.*?)</a>', blk)
         sku = re.search(r'product-card-sku">(.*?)<', blk)
+        code = strip_tags(sku.group(1)) if sku else ""
+        if code not in targets:
+            continue
         price = re.search(r'product-card-base-price">(.*?)<', blk)
         if not title:
             continue
@@ -163,9 +174,9 @@ def parse_cards(html):
         in_stock = (not nostock) and (addcart or bool(price))
         items.append({
             "id": pid.group(1) if pid else "",
-            "key": (sku.group(1).strip() if sku else (pid.group(1) if pid else "")),
+            "key": code,
             "name": strip_tags(title.group(1)),
-            "sku": sku.group(1).strip() if sku else "",
+            "sku": code,
             "url": (BASE + url.group(1)) if url else BASE,
             "price": strip_tags(price.group(1)) if price else "",
             "in_stock": bool(in_stock),
@@ -197,7 +208,11 @@ def wecom_send(text, dry=False):
 
 def run_once(dry=False, dump=False):
     state = load_state()
-    prev = state.get("items", {})
+    allowed = {f"{brand}|{sku}" for brand, targets in TARGETS.items() for sku in targets}
+    previous = state.get("items", {})
+    prev = {k: v for k, v in previous.items() if k in allowed}
+    if previous and not prev:
+        state["fail_streak"] = 0
     first_run = not prev
     now = now_cst()
     now_s = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -212,12 +227,17 @@ def run_once(dry=False, dump=False):
             errors.append("%s(%s)" % (brand, err))
             log("FAIL %s: %s" % (brand, err))
             continue
-        fetched_any = True
-        cards = parse_cards(html)
-        if not cards:
-            errors.append("%s(0商品)" % brand)
-            log("FAIL %s: parsed 0 items" % brand)
+        targets = TARGETS[brand]
+        cards = parse_cards(html, targets)
+        found = {card["sku"]: card for card in cards}
+        for code in targets.keys() - found.keys():
+            message = f"{brand}: missing {targets[code]} ({code})"
+            errors.append(message)
+            log("FAIL " + message)
+        if not found:
             continue
+        cards = list(found.values())
+        fetched_any = True
         in_stock_n = sum(1 for c in cards if c["in_stock"])
         log("OK %s: %d 款, 在售 %d" % (brand, len(cards), in_stock_n))
         if dump:
@@ -231,7 +251,7 @@ def run_once(dry=False, dump=False):
             is_now = it["in_stock"]
             should, reason = False, ""
             if is_now and not was:
-                if first_run and not FIRST_RUN_ALERT:
+                if not old and not FIRST_RUN_ALERT:
                     reason = ""
                 else:
                     should, reason = True, ("首次发现即在售" if not old else "新上架")
@@ -251,9 +271,10 @@ def run_once(dry=False, dump=False):
             new_items[key] = rec
 
     jumped = stock_set(new_items) != stock_set(prev)
-    need_save = first_run or jumped or bool(alerts) or not fetched_any
-    if fetched_any:
-        state["items"] = new_items
+    need_save = (previous.keys() != new_items.keys() or jumped or bool(alerts)
+                 or bool(errors) or bool(state.get("fail_streak")))
+    state["items"] = new_items
+    if fetched_any and not errors:
         state["fail_streak"] = 0
     else:
         state["fail_streak"] = int(state.get("fail_streak", 0)) + 1
@@ -282,14 +303,14 @@ def run_once(dry=False, dump=False):
         wecom_send("**⚠️ Smokingpipes 监控连续 %d 轮抓取失败**\n%s\n可能被 Cloudflare 拦，需要换出口或降频。" %
                    (fs, "; ".join(errors)), dry=dry)
 
-    return 0 if fetched_any else 1
+    return 0 if fetched_any and not errors else 1
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="只跑一轮")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不推送企微")
-    ap.add_argument("--dump", action="store_true", help="打印解析到的全部商品")
+    ap.add_argument("--dump", action="store_true", help="打印解析到的指定商品")
     ap.add_argument("--test-push", action="store_true", help="发一条测试消息到企微群，验证 webhook")
     args = ap.parse_args()
 
