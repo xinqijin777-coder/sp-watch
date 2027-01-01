@@ -2,7 +2,8 @@ name: sp-watch
 
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    # UTC 11:00–17:59 = Beijing 19:00–01:59.
+    - cron: '2-59/5 11-17 * * *'
   workflow_dispatch:
 
 permissions:
@@ -35,6 +36,12 @@ jobs:
           SP_PROXY: ${{ secrets.SP_PROXY }}
         shell: bash
         run: |
+          # Reject delayed or manually dispatched runs outside the same window.
+          hour=$(date -u +%H)
+          if (( 10#$hour < 11 || 10#$hour >= 18 )); then
+            echo "SKIP outside 19:00–02:00 Beijing time"
+            exit 0
+          fi
           # sp_watch_ci.py returns 0 for an expected Cloudflare cooldown and
           # non-zero for parse/HTTP errors that need attention.
           python sp_watch_ci.py --once
