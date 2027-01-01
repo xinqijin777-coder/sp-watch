@@ -127,8 +127,11 @@ def save_state(state):
 
 def new_session():
     kwargs = {
-        "impersonate": "chrome",
-        "headers": {"User-Agent": "sp-watch/1.0 (stock monitor)"},
+        "headers": {
+            "User-Agent": "sp-watch/1.0 (stock monitor)",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
     }
     if SP_PROXY:
         kwargs["proxies"] = {"http": SP_PROXY, "https": SP_PROXY}
@@ -159,19 +162,20 @@ def fetch(session, path, attempts=2):
     kind = None
     for attempt in range(attempts):
         try:
-            r = session.get(url, timeout=45,
-                            headers={"Accept-Language": "en-US,en;q=0.9",
-                                     "Cache-Control": "no-cache",
-                                     "Pragma": "no-cache"})
+            started = time.monotonic()
+            r = session.get(url, timeout=45)
             code = r.status_code
             txt = r.text or ""
             low = txt.lower()
             challenge = r.headers.get("cf-mitigated", "").lower() == "challenge"
-            marker = any(m in low for m in CF_MARKERS)
+            marker = next((m for m in CF_MARKERS if m in low), None)
             if code in (401, 403, 429, 503) or challenge or marker:
                 # 仅输出固定类别，避免记录响应正文、Cookie 和请求标识符。
                 retry = r.headers.get("Retry-After")
-                log(f"HTTP {code} challenge_header={challenge} page_marker={marker} "
+                html_type = r.headers.get("Content-Type", "").lower().startswith("text/html")
+                log(f"HTTP {code} path={path} elapsed={time.monotonic() - started:.2f}s "
+                    f"challenge_header={challenge} page_marker={marker!r} "
+                    f"html={html_type} cf_ray_present={'CF-Ray' in r.headers} "
                     f"auth_challenge={'WWW-Authenticate' in r.headers} "
                     f"retry_after_present={bool(retry)} redirected={r.url != url} "
                     f"proxy_configured={bool(SP_PROXY)}")
@@ -185,7 +189,7 @@ def fetch(session, path, attempts=2):
                 return txt, None, None
         except Exception as exc:
             kind = "%s" % type(exc).__name__
-            log("  fetch error: %s: %s" % (type(exc).__name__, exc))
+            log("  fetch error: %s" % kind)
         if attempt + 1 < attempts:
             time.sleep(3 + attempt * 4)
     return None, kind or "unknown", None
@@ -285,6 +289,15 @@ def notify_health(state, errors, dry=False):
     return True
 
 
+def report_check(message, warning=False):
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write(f"### Smokingpipes 库存检查\n\n{message}\n")
+        if warning:
+            print(f"::warning::{message}")
+
+
 def run_once(dry=False, dump=False):
     state = load_state()
     allowed = {f"{brand}|{sku}" for brand, targets in TARGETS.items() for sku in targets}
@@ -298,7 +311,9 @@ def run_once(dry=False, dump=False):
 
     resume = state.get("resume_after", 0)
     if resume > time.time():
-        log("SKIP 暂停访问至 %s，未查询库存" % datetime.fromtimestamp(resume, CST).isoformat())
+        message = "冷却中，未查询库存。暂停访问至 %s" % datetime.fromtimestamp(resume, CST).isoformat()
+        log("SKIP " + message)
+        report_check(message)
         if notify_health(state, [], dry):
             save_state(state)
         return 0
@@ -400,7 +415,15 @@ def run_once(dry=False, dump=False):
         wecom_send("\n".join(lines), dry=dry)
         log("ALERT %d 款: %s" % (len(alerts), ", ".join(r["name"] for _b, r, _x in alerts)[:200]))
 
-    # Cloudflare/限流是预期的降级状态：保留冷却时间并让 Actions 运行保持绿色。
+    if blocked_only:
+        end = datetime.fromtimestamp(state["resume_after"], CST).isoformat()
+        report_check(f"库存查询未完成，{errors[-1]}。暂停访问至 {end}", warning=True)
+    elif errors:
+        report_check("库存查询未完成，详见 Check stock 日志。", warning=True)
+    else:
+        report_check(f"已查询全部 {len(allowed)} 款商品，查询时间 {now_s}（北京时间）。")
+
+    # 保留冷却时间，避免把站点拒绝当作需要立即重试的脚本错误。
     # 解析错误、HTTP 其他错误仍返回失败，便于发现真正的回归。
     if blocked_only and not has_nonblocked_error:
         return 0
