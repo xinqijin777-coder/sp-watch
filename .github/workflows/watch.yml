@@ -37,7 +37,7 @@ jobs:
         run: |
           # sp_watch_ci.py returns 0 for an expected Cloudflare cooldown and
           # non-zero for parse/HTTP errors that need attention.
-          python sp_watch_ci.py --once
+          python sp_watch_ci.py --test-push
 
       - name: Persist state
         if: ${{ !cancelled() && (steps.stock.outcome == 'success' || steps.stock.outcome == 'failure') }}
