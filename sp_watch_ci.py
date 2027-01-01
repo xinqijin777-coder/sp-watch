@@ -4,8 +4,7 @@
 
 设计要点
 - 由 GitHub Actions runner（或境外 VPS）自己访问 smokingpipes.com，本机网络不跨境。
-- 用 curl_cffi 伪装浏览器 TLS 指纹：站点按指纹拦，不按 IP 拦（实测同机同秒
-  curl_cffi=200 / node fetch=403）。
+- 明确标识监控客户端。遇到拒绝访问或限流时停止本轮，保存冷却时间。
 - 只在"缺货 -> 有货"跳变时告警；重复提醒有间隔锁。
 - 状态只在跳变时写盘（CI 里据此决定是否提交 state.json，避免刷爆提交历史）。
 - 告警走企业微信群机器人 webhook（repo secret SP_WECOM_WEBHOOK）。
@@ -44,15 +43,18 @@ WECOM_WEBHOOK = os.environ.get("SP_WECOM_WEBHOOK", "")
 # 品牌页仅用于读取数据。只记录、输出和提醒以下三个 SKU。
 BRANDS = [
     ("Wessex", "/pipe-tobacco/wessex/"),
-    ("Samuel Gawith", "/pipe-tobacco/samuel-gawith/"),
+    ("Fribourg & Treyer", "/pipe-tobacco/fribourg-treyer/"),
+    ("Samuel Gawith", "/pipe-tobacco/samuel-gawith/?displayNum=72"),
 ]
 TARGETS = {
     "Wessex": {
         "003-068-0023": "Gold Brick Virginia Plug 100g",  # product_id=15990
     },
+    "Fribourg & Treyer": {
+        "003-028-0009": "Special Brown Flake 50g",  # product_id=1270
+    },
     "Samuel Gawith": {
-        "003-045-0018": "Special Brown Flake 50g",
-        "003-045-0082": "St. James Plug 8oz",
+        "003-059-0094": "St. James Plug 8oz",  # product_id=526546
     },
 }
 
@@ -119,7 +121,7 @@ def save_state(state):
 
 
 def new_session():
-    return creq.Session(impersonate="chrome")
+    return creq.Session(headers={"User-Agent": "sp-watch/1.0 (stock monitor)"})
 
 
 def fetch(session, path, attempts=2):
@@ -136,8 +138,7 @@ def fetch(session, path, attempts=2):
             txt = r.text or ""
             low = txt.lower()
             if code in (403, 429, 503) or any(m in low for m in CF_MARKERS):
-                kind = "blocked"
-                log("  blocked: HTTP %s, len=%d" % (code, len(txt)))
+                return None, f"blocked HTTP {code}"
             elif code != 200:
                 kind = "http_%s" % code
             elif "product-card" not in low:
@@ -148,7 +149,8 @@ def fetch(session, path, attempts=2):
         except Exception as exc:
             kind = "%s" % type(exc).__name__
             log("  fetch error: %s: %s" % (type(exc).__name__, exc))
-        time.sleep(3 + attempt * 4)
+        if attempt + 1 < attempts:
+            time.sleep(3 + attempt * 4)
     return None, kind or "unknown"
 
 
@@ -217,15 +219,25 @@ def run_once(dry=False, dump=False):
     now = now_cst()
     now_s = now.strftime("%Y-%m-%d %H:%M:%S")
 
+    resume = state.pop("resume_after", 0)
+    if resume > time.time():
+        log("FAIL 暂停访问至 %s，未查询库存" % datetime.fromtimestamp(resume, CST).isoformat())
+        return 1
     session = new_session()
     alerts, errors, fetched_any = [], [], False
     new_items = dict(prev)
 
-    for brand, path in BRANDS:
+    for index, (brand, path) in enumerate(BRANDS):
+        if index:
+            time.sleep(2)
         html, err = fetch(session, path)
         if html is None:
             errors.append("%s(%s)" % (brand, err))
             log("FAIL %s: %s" % (brand, err))
+            if err.startswith("blocked"):
+                state["resume_after"] = int(time.time()) + 6 * 3600
+                log("停止本轮，暂停访问 6 小时。保留上次库存状态。")
+                break
             continue
         targets = TARGETS[brand]
         cards = parse_cards(html, targets)
@@ -271,7 +283,7 @@ def run_once(dry=False, dump=False):
             new_items[key] = rec
 
     jumped = stock_set(new_items) != stock_set(prev)
-    need_save = (previous.keys() != new_items.keys() or jumped or bool(alerts)
+    need_save = (bool(resume) or previous.keys() != new_items.keys() or jumped or bool(alerts)
                  or bool(errors) or bool(state.get("fail_streak")))
     state["items"] = new_items
     if fetched_any and not errors:
@@ -300,7 +312,7 @@ def run_once(dry=False, dump=False):
 
     fs = state.get("fail_streak", 0)
     if errors and fs and fs % 6 == 0:
-        wecom_send("**⚠️ Smokingpipes 监控连续 %d 轮抓取失败**\n%s\n可能被 Cloudflare 拦，需要换出口或降频。" %
+        wecom_send("**⚠️ Smokingpipes 监控连续 %d 轮抓取失败**\n%s\n请核实网站访问权限及官方补货邮件。" %
                    (fs, "; ".join(errors)), dry=dry)
 
     return 0 if fetched_any and not errors else 1
