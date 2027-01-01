@@ -19,6 +19,7 @@
 依赖： pip install curl_cffi
 """
 import argparse
+from email.utils import parsedate_to_datetime
 import json
 import os
 import random
@@ -124,8 +125,26 @@ def new_session():
     return creq.Session(headers={"User-Agent": "sp-watch/1.0 (stock monitor)"})
 
 
+def retry_deadline(value):
+    # Retry-After 可以是秒数或 HTTP 日期，不能缩短原有的六小时暂停。
+    now = int(time.time())
+    minimum = now + 6 * 3600
+    if not value:
+        return minimum
+    try:
+        value = value.strip()
+        deadline = (now + int(value) if re.fullmatch(r"[0-9]+", value)
+                    else int(parsedate_to_datetime(value).timestamp()))
+        if deadline > minimum:
+            datetime.fromtimestamp(deadline, CST)  # 确保能显示截止时间
+            return deadline
+    except (ValueError, TypeError, OverflowError, OSError):
+        log("Retry-After 无法解析，保留六小时暂停")
+    return minimum
+
+
 def fetch(session, path, attempts=2):
-    """返回 (html, error_kind)。error_kind: None / 'blocked' / 'http_NNN' / 'parse' """
+    """返回页面、错误类别和最早可再次访问的时间戳。"""
     url = BASE + path
     kind = None
     for attempt in range(attempts):
@@ -137,21 +156,28 @@ def fetch(session, path, attempts=2):
             code = r.status_code
             txt = r.text or ""
             low = txt.lower()
-            if code in (403, 429, 503) or any(m in low for m in CF_MARKERS):
-                return None, f"blocked HTTP {code}"
+            challenge = r.headers.get("cf-mitigated", "").lower() == "challenge"
+            marker = any(m in low for m in CF_MARKERS)
+            if code in (401, 403, 429, 503) or challenge or marker:
+                # 仅输出固定类别，避免记录响应正文、Cookie 和请求标识符。
+                retry = r.headers.get("Retry-After")
+                log(f"HTTP {code} challenge_header={challenge} page_marker={marker} "
+                    f"auth_challenge={'WWW-Authenticate' in r.headers} "
+                    f"retry_after_present={bool(retry)} redirected={r.url != url}")
+                return None, f"blocked HTTP {code}", retry_deadline(retry)
             elif code != 200:
                 kind = "http_%s" % code
             elif "product-card" not in low:
                 kind = "parse"
                 log("  no product cards (len=%d)" % len(txt))
             else:
-                return txt, None
+                return txt, None, None
         except Exception as exc:
             kind = "%s" % type(exc).__name__
             log("  fetch error: %s: %s" % (type(exc).__name__, exc))
         if attempt + 1 < attempts:
             time.sleep(3 + attempt * 4)
-    return None, kind or "unknown"
+    return None, kind or "unknown", None
 
 
 CARD_SPLIT = re.compile(r'(?i)<article class="product-card"')
@@ -230,13 +256,13 @@ def run_once(dry=False, dump=False):
     for index, (brand, path) in enumerate(BRANDS):
         if index:
             time.sleep(2)
-        html, err = fetch(session, path)
+        html, err, deadline = fetch(session, path)
         if html is None:
             errors.append("%s(%s)" % (brand, err))
             log("FAIL %s: %s" % (brand, err))
-            if err.startswith("blocked"):
-                state["resume_after"] = int(time.time()) + 6 * 3600
-                log("停止本轮，暂停访问 6 小时。保留上次库存状态。")
+            if deadline is not None:
+                state["resume_after"] = deadline
+                log("停止本轮，暂停访问至 %s" % datetime.fromtimestamp(deadline, CST).isoformat())
                 break
             continue
         targets = TARGETS[brand]
