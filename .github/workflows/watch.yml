@@ -2,7 +2,7 @@ name: sp-watch
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -17,9 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -28,13 +28,24 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      - name: Check stock (blocked 不算失败)
+      - name: Check stock
+        id: stock
         env:
           SP_WECOM_WEBHOOK: ${{ secrets.SP_WECOM_WEBHOOK }}
           SP_PROXY: ${{ secrets.SP_PROXY }}
-        run: python sp_watch_ci.py --once || echo "run finished non-zero (likely blocked)"
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/stock.log"
+          status=0
+          python sp_watch_ci.py --once | tee "$log" || status=$?
+          if grep -Eq '^\[[^]]+\] FAIL ' "$log"; then
+            echo '::error::At least one brand failed to load or parse. Check the FAIL lines above.'
+            exit 1
+          fi
+          exit "$status"
 
       - name: Persist state
+        if: ${{ !cancelled() && (steps.stock.outcome == 'success' || steps.stock.outcome == 'failure') }}
         run: |
           if [ -n "$(git status --porcelain state.json)" ]; then
             git config user.name "sp-watch-bot"
