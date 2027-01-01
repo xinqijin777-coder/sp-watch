@@ -245,6 +245,46 @@ def wecom_send(text, dry=False):
         return False
 
 
+def notify_health(state, errors, dry=False):
+    """Return whether notification state changed. Never acknowledge a failed push."""
+    if dry:
+        return False
+    now = int(time.time())
+    deadline = state.get("resume_after", 0)
+    paused = deadline > now
+    incident = state.get("health_alert")
+    failed = paused or bool(errors)
+    if not failed and not incident:
+        return state.pop("health_retry", None) is not None
+    if failed and incident and incident["deadline"] == deadline:
+        if paused or now < incident["sent"] + 21600:
+            return state.pop("health_retry", None) is not None
+    kind = "fault" if failed else "recovery"
+    retry = state.get("health_retry", {})
+    if retry.get("kind") == kind and retry["after"] > now:
+        return False
+    stamp = now_cst().strftime("%Y-%m-%d %H:%M:%S")
+    if failed:
+        reason = "；".join(errors) or "上次访问受阻，目前仍在冷却，未查询库存"
+        text = f"**⚠️ Smokingpipes 库存监控异常**\n北京时间：{stamp}\n原因：{reason[:500]}\n库存数据不完整，可能漏报补货。"
+        if paused:
+            end = datetime.fromtimestamp(deadline, CST).strftime("%Y-%m-%d %H:%M:%S")
+            text += f"\n冷却截止：{end}（北京时间）\n冷却结束后仅在 19:00–次日 02:00 时段重试。"
+    else:
+        text = f"**✅ Smokingpipes 库存监控已恢复**\n北京时间：{stamp}\n本轮已查到全部监控商品的库存状态，不代表商品已补货。"
+    if not wecom_send(text):
+        state["health_retry"] = {"kind": kind, "after": now + 300}
+        log("WARN health notification failed; retry after 5 minutes")
+        return True
+    state.pop("health_retry", None)
+    if failed:
+        state["health_alert"] = {"deadline": deadline, "sent": now}
+    else:
+        state.pop("health_alert", None)
+    log(f"health notification sent: {kind}")
+    return True
+
+
 def run_once(dry=False, dump=False):
     state = load_state()
     allowed = {f"{brand}|{sku}" for brand, targets in TARGETS.items() for sku in targets}
@@ -256,10 +296,13 @@ def run_once(dry=False, dump=False):
     now = now_cst()
     now_s = now.strftime("%Y-%m-%d %H:%M:%S")
 
-    resume = state.pop("resume_after", 0)
+    resume = state.get("resume_after", 0)
     if resume > time.time():
         log("SKIP 暂停访问至 %s，未查询库存" % datetime.fromtimestamp(resume, CST).isoformat())
+        if notify_health(state, [], dry):
+            save_state(state)
         return 0
+    state.pop("resume_after", None)
     session = new_session()
     alerts, errors, fetched_any = [], [], False
     blocked_only = False
@@ -285,6 +328,7 @@ def run_once(dry=False, dump=False):
         cards = parse_cards(html, targets)
         found = {card["sku"]: card for card in cards}
         for code in targets.keys() - found.keys():
+            has_nonblocked_error = True
             message = f"{brand}: missing {targets[code]} ({code})"
             errors.append(message)
             log("FAIL " + message)
@@ -332,7 +376,11 @@ def run_once(dry=False, dump=False):
         state["fail_streak"] = 0
     else:
         state["fail_streak"] = int(state.get("fail_streak", 0)) + 1
-    if need_save:
+    if not fetched_any and not errors:
+        errors.append("未获取到库存数据")
+    if notify_health(state, errors, dry):
+        need_save = True
+    if need_save and not dry:
         state["last_run"] = now_s
         save_state(state)
         log("state saved (first_run=%s jumped=%s alerts=%d)" % (first_run, jumped, len(alerts)))
@@ -351,11 +399,6 @@ def run_once(dry=False, dump=False):
         lines.append("手慢无，稀有调配常几小时内售罄。")
         wecom_send("\n".join(lines), dry=dry)
         log("ALERT %d 款: %s" % (len(alerts), ", ".join(r["name"] for _b, r, _x in alerts)[:200]))
-
-    fs = state.get("fail_streak", 0)
-    if errors and fs and fs % 6 == 0:
-        wecom_send("**⚠️ Smokingpipes 监控连续 %d 轮抓取失败**\n%s\n请核实网站访问权限及官方补货邮件。" %
-                   (fs, "; ".join(errors)), dry=dry)
 
     # Cloudflare/限流是预期的降级状态：保留冷却时间并让 Actions 运行保持绿色。
     # 解析错误、HTTP 其他错误仍返回失败，便于发现真正的回归。
