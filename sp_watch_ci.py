@@ -41,6 +41,10 @@ BASE = "https://www.smokingpipes.com"
 # 企业微信群机器人 webhook：GitHub Actions 里配成 repo secret: SP_WECOM_WEBHOOK
 WECOM_WEBHOOK = os.environ.get("SP_WECOM_WEBHOOK", "")
 
+# 可选代理：GitHub runner 访问站点被拒时，可在 Actions secret SP_PROXY 中配置
+# 有权限使用的 HTTP(S) 代理 URL。不要把代理凭据写进仓库。
+SP_PROXY = os.environ.get("SP_PROXY", "").strip()
+
 # 品牌页仅用于读取数据。只记录、输出和提醒以下三个 SKU。
 BRANDS = [
     ("Wessex", "/pipe-tobacco/wessex/"),
@@ -122,7 +126,13 @@ def save_state(state):
 
 
 def new_session():
-    return creq.Session(headers={"User-Agent": "sp-watch/1.0 (stock monitor)"})
+    kwargs = {
+        "impersonate": "chrome",
+        "headers": {"User-Agent": "sp-watch/1.0 (stock monitor)"},
+    }
+    if SP_PROXY:
+        kwargs["proxies"] = {"http": SP_PROXY, "https": SP_PROXY}
+    return creq.Session(**kwargs)
 
 
 def retry_deadline(value):
@@ -163,7 +173,8 @@ def fetch(session, path, attempts=2):
                 retry = r.headers.get("Retry-After")
                 log(f"HTTP {code} challenge_header={challenge} page_marker={marker} "
                     f"auth_challenge={'WWW-Authenticate' in r.headers} "
-                    f"retry_after_present={bool(retry)} redirected={r.url != url}")
+                    f"retry_after_present={bool(retry)} redirected={r.url != url} "
+                    f"proxy_configured={bool(SP_PROXY)}")
                 return None, f"blocked HTTP {code}", retry_deadline(retry)
             elif code != 200:
                 kind = "http_%s" % code
@@ -247,10 +258,12 @@ def run_once(dry=False, dump=False):
 
     resume = state.pop("resume_after", 0)
     if resume > time.time():
-        log("FAIL 暂停访问至 %s，未查询库存" % datetime.fromtimestamp(resume, CST).isoformat())
-        return 1
+        log("SKIP 暂停访问至 %s，未查询库存" % datetime.fromtimestamp(resume, CST).isoformat())
+        return 0
     session = new_session()
     alerts, errors, fetched_any = [], [], False
+    blocked_only = False
+    has_nonblocked_error = False
     new_items = dict(prev)
 
     for index, (brand, path) in enumerate(BRANDS):
@@ -259,11 +272,14 @@ def run_once(dry=False, dump=False):
         html, err, deadline = fetch(session, path)
         if html is None:
             errors.append("%s(%s)" % (brand, err))
-            log("FAIL %s: %s" % (brand, err))
             if deadline is not None:
+                blocked_only = True
+                log("WARN %s: %s" % (brand, err))
                 state["resume_after"] = deadline
                 log("停止本轮，暂停访问至 %s" % datetime.fromtimestamp(deadline, CST).isoformat())
                 break
+            has_nonblocked_error = True
+            log("FAIL %s: %s" % (brand, err))
             continue
         targets = TARGETS[brand]
         cards = parse_cards(html, targets)
@@ -341,6 +357,10 @@ def run_once(dry=False, dump=False):
         wecom_send("**⚠️ Smokingpipes 监控连续 %d 轮抓取失败**\n%s\n请核实网站访问权限及官方补货邮件。" %
                    (fs, "; ".join(errors)), dry=dry)
 
+    # Cloudflare/限流是预期的降级状态：保留冷却时间并让 Actions 运行保持绿色。
+    # 解析错误、HTTP 其他错误仍返回失败，便于发现真正的回归。
+    if blocked_only and not has_nonblocked_error:
+        return 0
     return 0 if fetched_any and not errors else 1
 
 

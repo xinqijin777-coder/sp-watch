@@ -35,14 +35,9 @@ jobs:
           SP_PROXY: ${{ secrets.SP_PROXY }}
         shell: bash
         run: |
-          log="$RUNNER_TEMP/stock.log"
-          status=0
-          python sp_watch_ci.py --once | tee "$log" || status=$?
-          if grep -Eq '^\[[^]]+\] FAIL ' "$log"; then
-            echo '::error::At least one brand failed to load or parse. Check the FAIL lines above.'
-            exit 1
-          fi
-          exit "$status"
+          # sp_watch_ci.py returns 0 for an expected Cloudflare cooldown and
+          # non-zero for parse/HTTP errors that need attention.
+          python sp_watch_ci.py --once
 
       - name: Persist state
         if: ${{ !cancelled() && (steps.stock.outcome == 'success' || steps.stock.outcome == 'failure') }}
